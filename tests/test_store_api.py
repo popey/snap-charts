@@ -95,6 +95,62 @@ class StoreClientTests(unittest.TestCase):
             constructor.assert_called_once()
             self.assertTrue(all(client is clients[0] for client in clients))
 
+    def test_revoked_registration_resolves_public_id_once_across_workers(self):
+        self.client._snap_ids = {'ladybird': {'status': 'Revoked', 'snap-id': None}}
+        lookups = []
+
+        def request(req, **kwargs):
+            if req.full_url == 'https://api.snapcraft.io/v2/snaps/info/ladybird':
+                self.assertIsNone(req.get_header('Authorization'))
+                self.assertEqual(req.get_header('Snap-device-series'), '16')
+                lookups.append(req)
+                return response({'name': 'ladybird', 'snap-id': 'published-id'})
+            self.assertEqual(req.full_url, 'https://dashboard.snapcraft.io/dev/api/snaps/metrics')
+            self.assertIsNotNone(req.get_header('Authorization'))
+            self.assertEqual(json.loads(req.data)['filters'][0]['snap_id'], 'published-id')
+            return response({'metrics': [{'status': 'OK'}]})
+
+        with patch('store_api.urlopen', side_effect=request), ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(self.client.metrics, 'ladybird', 'metric', '2026-12-01', '2026-12-03')
+                       for _ in range(4)]
+            self.assertEqual([f.result(timeout=10) for f in futures], [{'status': 'OK'}] * 4)
+        self.assertEqual(len(lookups), 1)
+
+    def test_public_id_lookup_failure_is_retryable_and_sanitized(self):
+        self.client._snap_ids = {'ladybird': {'snap-id': None}}
+        error = HTTPError('url', 404, 'secret diagnostic', {}, None)
+        with patch('store_api.urlopen', side_effect=[error,
+                response({'name': 'ladybird', 'snap-id': 'published-id'})]):
+            with self.assertRaisesRegex(StoreError, '^Public snap ID lookup failed: HTTPError$'):
+                self.client.snap_id('ladybird')
+            self.assertIsNone(self.client._snap_ids['ladybird']['snap-id'])
+            self.assertEqual(self.client.snap_id('ladybird'), 'published-id')
+
+    def test_invalid_public_id_response_never_reaches_metrics_endpoint(self):
+        for payload in (None, {}, {'name': 'other', 'snap-id': 'other-id'},
+                        {'name': 'ladybird', 'snap-id': None}, {'name': 'ladybird', 'snap-id': ''},
+                        {'name': 'ladybird', 'snap-id': 42}):
+            self.client._snap_ids = {'ladybird': {'snap-id': None}}
+            with self.subTest(payload=payload), patch('store_api.urlopen', return_value=response(payload)) as request:
+                with self.assertRaisesRegex(StoreError, 'invalid snap ID response'):
+                    self.client.metrics('ladybird', 'metric', '2026-12-01', '2026-12-03')
+                self.assertEqual(request.call_count, 1)
+                self.assertIsNone(self.client._snap_ids['ladybird']['snap-id'])
+
+    def test_unlisted_snap_does_not_trigger_public_lookup(self):
+        self.client._snap_ids = self.account['snaps']['16']
+        with patch('store_api.urlopen') as request:
+            with self.assertRaisesRegex(StoreError, 'not accessible with these credentials'):
+                self.client.snap_id('unknown')
+            request.assert_not_called()
+
+    def test_resolved_public_id_does_not_bypass_metrics_authorization(self):
+        self.client._snap_ids = {'ladybird': {'snap-id': None}}
+        with patch('store_api.urlopen', side_effect=[response({'name': 'ladybird', 'snap-id': 'published-id'}),
+                HTTPError('url', 403, 'secret diagnostic', {}, None)]):
+            with self.assertRaisesRegex(StoreError, '^Store request failed with HTTP 403$'):
+                self.client.metrics('ladybird', 'metric', '2026-12-01', '2026-12-03')
+
 
 if __name__ == '__main__':
     unittest.main()
