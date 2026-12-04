@@ -4,6 +4,7 @@ import json
 import os
 from threading import Lock
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from pymacaroons import Macaroon
@@ -74,10 +75,28 @@ class StoreClient:
             return self._snap_ids
 
     def snap_id(self, name):
-        try:
-            return self._account_snaps()[name]['snap-id']
-        except KeyError:
-            raise StoreError(f'Snap {name} is not accessible with these credentials') from None
+        snaps = self._account_snaps()
+        with self._account_lock:
+            if name not in snaps:
+                raise StoreError(f'Snap {name} is not accessible with these credentials')
+            snap_id = snaps[name].get('snap-id')
+            if isinstance(snap_id, str) and snap_id:
+                return snap_id
+            # A revoked name registration can shadow a collaborator's published
+            # snap and have a null ID. Resolve only this already-selected name;
+            # the authenticated metrics endpoint still enforces access.
+            request = Request('https://api.snapcraft.io/v2/snaps/info/' + quote(name, safe=''),
+                              headers={'Snap-Device-Series': SERIES, 'User-Agent': 'snap-charts/0.1'})
+            try:
+                with urlopen(request, timeout=60) as response:
+                    info = json.load(response)
+            except (OSError, ValueError) as error:
+                raise StoreError(f'Public snap ID lookup failed: {type(error).__name__}') from None
+            if (not isinstance(info, dict) or info.get('name') != name
+                    or not isinstance(info.get('snap-id'), str) or not info['snap-id']):
+                raise StoreError('Public Store returned an invalid snap ID response')
+            snaps[name]['snap-id'] = info['snap-id']
+            return info['snap-id']
 
     def metrics(self, snap, metric, start, end):
         result = self._request('POST', '/dev/api/snaps/metrics', {'filters': [
